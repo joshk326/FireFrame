@@ -19,11 +19,11 @@ import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Matrix;
 import android.graphics.Outline;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
@@ -110,6 +110,7 @@ public class HomeScreen extends FrameLayout {
         {"sunrise", "Sunrise over the horizon  ·  ISS Expedition 40, NASA"},
     };
     static final String CUSTOM = "custom";
+    static final String PREF_COLORED_ICONS = "colored_icons";
 
     final DecelerateInterpolator ease = new DecelerateInterpolator(2f);
     final Map<String, Bitmap> logoCache = new HashMap<>();
@@ -467,16 +468,19 @@ public class HomeScreen extends FrameLayout {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setGravity(Gravity.CENTER);
         ImageView icon = new ImageView(ctx);
-        String logo = LOGOS.get(p);
+        boolean coloredIcons = isColoredIcons();
+        String logo = coloredIcons ? null : LOGOS.get(p);
         if (logo != null) {
             icon.setImageBitmap(logo(logo));
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
             col.addView(icon, new LinearLayout.LayoutParams(px(150), px(78)));
         } else {
             try { icon.setImageDrawable(pm.getApplicationIcon(p)); } catch (PackageManager.NameNotFoundException ignored) {}
-            ColorMatrix grey = new ColorMatrix();
-            grey.setSaturation(0);
-            icon.setColorFilter(new ColorMatrixColorFilter(grey));
+            if (!coloredIcons) {
+                ColorMatrix grey = new ColorMatrix();
+                grey.setSaturation(0);
+                icon.setColorFilter(new ColorMatrixColorFilter(grey));
+            }
             icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
             rounded(icon, 20);
             col.addView(icon, new LinearLayout.LayoutParams(px(82), px(82)));
@@ -574,28 +578,107 @@ public class HomeScreen extends FrameLayout {
         });
     }
 
+    boolean isColoredIcons() {
+        return prefs.getBoolean(PREF_COLORED_ICONS, false);
+    }
+
+    void setColoredIcons(boolean colored) {
+        prefs.edit().putBoolean(PREF_COLORED_ICONS, colored).apply();
+        dockVersion++;
+        buildDock();
+    }
+
+    void exportConfigurations() {
+        final List<String> currentDock = new ArrayList<>(dock);
+        new Thread(() -> {
+            final ConfigBackup.ExportResult result = ConfigBackup.exportConfig(ctx, currentDock);
+            post(() -> {
+                if (result.success) {
+                    showCaption("Exported " + result.dockedCount + " docked, " + result.hiddenCount
+                            + " hidden to " + result.locationLabel);
+                } else {
+                    showCaption("Couldn't export configurations");
+                }
+            });
+        }).start();
+    }
+
+    void importConfigurations() {
+        new Thread(() -> {
+            final ConfigBackup.ImportResult result = ConfigBackup.importConfig(ctx);
+            post(() -> {
+                if (result.success) {
+                    dockVersion++;
+                    buildDock();
+                    showCaption("Imported " + result.dockedCount + " docked, " + result.hiddenCount + " hidden apps");
+                } else {
+                    showCaption(result.error != null ? result.error : "Couldn't import configurations");
+                }
+            });
+        }).start();
+    }
+
     void openSettingsMenu(View anchor) {
         boolean amazon = isInstalled(HomeService.AMAZON_HOME);
-        final List<String> items = new ArrayList<>(amazon ? Arrays.asList("Fire TV settings", "Amazon home screen") : Arrays.asList("TV settings"));
-        final String update = Updater.available(ctx);
-        if (update != null) items.add("Update to FireFrame " + update);
-        menu(anchor, items.toArray(new String[0]), which -> {
-            if (which == 0) {
+        final List<String> items = new ArrayList<>();
+        final List<Boolean> checks = new ArrayList<>();
+        final List<Runnable> actions = new ArrayList<>();
+
+        if (amazon) {
+            items.add("Fire TV settings");
+            checks.add(null);
+            actions.add(() -> {
                 HomeService.pause(true);
                 // Amazon's own settings screen. Settings.ACTION_SETTINGS goes through Amazon's home screen on Fire OS 7 and 8.
                 if (!start(new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_SETTINGS")
                         .setPackage(HomeService.AMAZON_HOME))) start(new Intent(Settings.ACTION_SETTINGS));
-            } else if (update != null && which == items.size() - 1) {
-                showCaption("Downloading FireFrame " + update + "…");
-                Updater.install(ctx, () -> showCaption("Couldn't download the update. Check the Wi-Fi and try again."));
-            } else {
+            });
+            items.add("Amazon home screen");
+            checks.add(null);
+            actions.add(() -> {
                 HomeService.pause(false);
                 Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                         .setPackage(HomeService.AMAZON_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 if (!start(home)) showCaption("Amazon's home screen isn't available");
                 else if (ctx instanceof Activity) ((Activity) ctx).finish();
-            }
+            });
+        } else {
+            items.add("TV settings");
+            checks.add(null);
+            actions.add(() -> {
+                HomeService.pause(true);
+                if (!start(new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_SETTINGS")
+                        .setPackage(HomeService.AMAZON_HOME))) start(new Intent(Settings.ACTION_SETTINGS));
+            });
+        }
+
+        final boolean colored = isColoredIcons();
+        items.add("Normal colored app icons");
+        checks.add(colored);
+        actions.add(() -> {
+            setColoredIcons(!colored);
+            showCaption(!colored ? "Using normal colored app icons" : "Using grayscale app icons");
         });
+
+        items.add("Export configurations");
+        checks.add(null);
+        actions.add(this::exportConfigurations);
+
+        items.add("Import configurations");
+        checks.add(null);
+        actions.add(this::importConfigurations);
+
+        final String update = Updater.available(ctx);
+        if (update != null) {
+            items.add("Update to FireFrame " + update);
+            checks.add(null);
+            actions.add(() -> {
+                showCaption("Downloading FireFrame " + update + "…");
+                Updater.install(ctx, () -> showCaption("Couldn't download the update. Check the Wi-Fi and try again."));
+            });
+        }
+
+        menu(anchor, items.toArray(new String[0]), checks.toArray(new Boolean[0]), which -> actions.get(which).run());
     }
 
     boolean start(Intent i) {
@@ -613,6 +696,10 @@ public class HomeScreen extends FrameLayout {
 
     // A small glass menu by the anchor. Back closes it.
     void menu(View anchor, String[] items, final Pick pick) {
+        menu(anchor, items, null, pick);
+    }
+
+    void menu(View anchor, String[] items, Boolean[] checked, final Pick pick) {
         FrameLayout layer = new FrameLayout(ctx);
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -624,14 +711,21 @@ public class HomeScreen extends FrameLayout {
         View first = null;
         for (int i = 0; i < items.length; i++) {
             final int which = i;
+            Boolean isChecked = checked != null && i < checked.length ? checked[i] : null;
             FrameLayout row = focusTile(22, 1f);
             TextView t = new TextView(ctx);
             style(t, 28, medium);
             t.setText(items[i]);
-            t.setPadding(px(28), px(18), px(48), px(18));
+            t.setPadding(px(28), px(18), isChecked != null ? px(80) : px(48), px(18));
             t.setSingleLine(true);
             t.setEllipsize(TextUtils.TruncateAt.END);
-            row.addView(t, new FrameLayout.LayoutParams(-2, -2));
+            row.addView(t, new FrameLayout.LayoutParams(-2, -2, Gravity.LEFT | Gravity.CENTER_VERTICAL));
+            if (isChecked != null) {
+                CheckBoxView cb = new CheckBoxView(ctx, isChecked);
+                FrameLayout.LayoutParams cblp = new FrameLayout.LayoutParams(px(28), px(28), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+                cblp.rightMargin = px(28);
+                row.addView(cb, cblp);
+            }
             row.setOnClickListener(v -> { closeLayer(); pick.pick(which); });
             box.addView(row, new LinearLayout.LayoutParams(-1, -2));
             if (first == null) first = row;
@@ -827,6 +921,48 @@ public class HomeScreen extends FrameLayout {
                 float e = edge.getStrokeWidth() / 2;
                 rect.inset(e, e);
                 c.drawRoundRect(rect, radius - e, radius - e, edge);
+            }
+        }
+    }
+
+    class CheckBoxView extends View {
+        final boolean checked;
+        final Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final Paint checkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        final RectF rect = new RectF();
+        final Path path = new Path();
+
+        CheckBoxView(Context c, boolean checked) {
+            super(c);
+            this.checked = checked;
+            if (checked) {
+                boxPaint.setStyle(Paint.Style.FILL);
+                boxPaint.setColor(0xFFFFFFFF);
+                checkPaint.setStyle(Paint.Style.STROKE);
+                checkPaint.setColor(0xFF202024);
+                checkPaint.setStrokeWidth(Math.max(2f, px(3f)));
+                checkPaint.setStrokeCap(Paint.Cap.ROUND);
+                checkPaint.setStrokeJoin(Paint.Join.ROUND);
+            } else {
+                boxPaint.setStyle(Paint.Style.STROKE);
+                boxPaint.setColor(0xCCFFFFFF);
+                boxPaint.setStrokeWidth(Math.max(1.5f, px(2.5f)));
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight();
+            float inset = checked ? 0 : boxPaint.getStrokeWidth() / 2f;
+            rect.set(inset, inset, w - inset, h - inset);
+            float r = px(7);
+            c.drawRoundRect(rect, r, r, boxPaint);
+            if (checked) {
+                path.reset();
+                path.moveTo(w * 0.24f, h * 0.52f);
+                path.lineTo(w * 0.42f, h * 0.70f);
+                path.lineTo(w * 0.76f, h * 0.32f);
+                c.drawPath(path, checkPaint);
             }
         }
     }
