@@ -322,6 +322,10 @@ public class HomeScreen extends FrameLayout {
             }
         }
         if (intent != null) {
+            if (intent.hasExtra("import_config")) {
+                android.util.Log.e("FireFrameConfig", "applyExtras has import_config");
+                importConfigurations();
+            }
             String city = intent.getStringExtra("city");
             String lat = intent.getStringExtra("lat");
             String lon = intent.getStringExtra("lon");

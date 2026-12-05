@@ -154,8 +154,14 @@ public class ConfigBackup {
             String json = toJson(dockToSave, hiddenToSave);
             byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
 
+            try {
+                writeFile(new File(ctx.getFilesDir(), FILE_NAME), bytes);
+            } catch (Exception ignored) {}
+
             File appFile = appConfigFile(ctx);
-            writeFile(appFile, bytes);
+            try {
+                writeFile(appFile, bytes);
+            } catch (Exception ignored) {}
 
             boolean savedToDownloads = writeDownloadsFile(ctx, bytes);
             String label = savedToDownloads ? "Download/" + FILE_NAME : appFile.getAbsolutePath();
@@ -168,6 +174,7 @@ public class ConfigBackup {
     public static ImportResult importConfig(Context ctx) {
         try {
             String raw = readLatestConfig(ctx);
+            android.util.Log.e("FireFrameConfig", "importConfig raw len: " + (raw != null ? raw.length() : -1));
             if (raw == null) {
                 return new ImportResult(false, 0, 0, "No " + FILE_NAME + " found");
             }
@@ -214,9 +221,22 @@ public class ConfigBackup {
             out.write(bytes);
             out.flush();
         }
+        try {
+            file.setReadable(true, false);
+            file.setWritable(true, false);
+        } catch (Exception ignored) {}
     }
 
     static boolean writeDownloadsFile(Context ctx, byte[] bytes) {
+        boolean success = false;
+        try {
+            File f = publicDownloadsFile();
+            if (f != null) {
+                writeFile(f, bytes);
+                success = true;
+            }
+        } catch (Exception ignored) {}
+
         if (Build.VERSION.SDK_INT >= 29) {
             try {
                 ContentResolver cr = ctx.getContentResolver();
@@ -227,87 +247,98 @@ public class ConfigBackup {
                         if (out != null) {
                             out.write(bytes);
                             out.flush();
-                            return true;
+                            success = true;
                         }
                     } catch (Exception ignored) {
-                        // Fall through to inserting a fresh entry if the existing one isn't writable.
+                        target = null;
                     }
                 }
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.MediaColumns.DISPLAY_NAME, FILE_NAME);
-                values.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
-                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                target = cr.insert(collection, values);
-                if (target != null) {
-                    try (OutputStream out = cr.openOutputStream(target, "wt")) {
-                        if (out != null) {
-                            out.write(bytes);
-                            out.flush();
-                            return true;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-            return false;
-        }
-        try {
-            File f = publicDownloadsFile();
-            if (f != null) {
-                writeFile(f, bytes);
-                return true;
-            }
-        } catch (Exception ignored) {}
-        return false;
-    }
-
-    static String readLatestConfig(Context ctx) {
-        long bestTime = -1;
-        String bestContent = null;
-
-        File appFile = appConfigFile(ctx);
-        if (appFile.exists() && appFile.isFile() && appFile.canRead()) {
-            String content = readFile(appFile);
-            if (content != null) {
-                bestTime = appFile.lastModified();
-                bestContent = content;
-            }
-        }
-
-        File pubFile = publicDownloadsFile();
-        if (pubFile != null && pubFile.exists() && pubFile.isFile() && pubFile.canRead()) {
-            long mod = pubFile.lastModified();
-            if (mod >= bestTime) {
-                String content = readFile(pubFile);
-                if (content != null) {
-                    bestTime = mod;
-                    bestContent = content;
-                }
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                ContentResolver cr = ctx.getContentResolver();
-                Uri collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-                String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_MODIFIED};
-                String sel = MediaStore.MediaColumns.DISPLAY_NAME + "=?";
-                try (Cursor c = cr.query(collection, proj, sel, new String[] {FILE_NAME},
-                        MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
-                    if (c != null && c.moveToFirst()) {
-                        long id = c.getLong(0);
-                        long modMs = c.getLong(1) * 1000L;
-                        if (bestContent == null || modMs > bestTime) {
-                            Uri uri = ContentUris.withAppendedId(collection, id);
-                            try (InputStream in = cr.openInputStream(uri)) {
-                                String content = readStream(in);
-                                if (content != null) {
-                                    bestContent = content;
-                                }
+                if (target == null) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, FILE_NAME);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    target = cr.insert(collection, values);
+                    if (target != null) {
+                        try (OutputStream out = cr.openOutputStream(target, "wt")) {
+                            if (out != null) {
+                                out.write(bytes);
+                                out.flush();
+                                success = true;
                             }
                         }
                     }
                 }
             } catch (Exception ignored) {}
+        }
+        return success;
+    }
+
+    static String readLatestConfig(Context ctx) {
+        android.util.Log.e("FireFrameConfig", "readLatestConfig started");
+        long bestTime = -1;
+        String bestContent = null;
+
+        List<File> candidates = new ArrayList<>();
+        candidates.add(new File(ctx.getFilesDir(), FILE_NAME));
+        File extDir = ctx.getExternalFilesDir(null);
+        if (extDir != null) candidates.add(new File(extDir, FILE_NAME));
+        File pubFile = publicDownloadsFile();
+        if (pubFile != null) candidates.add(pubFile);
+        candidates.add(new File("/sdcard/Download", FILE_NAME));
+        candidates.add(new File("/storage/emulated/0/Download", FILE_NAME));
+        candidates.add(new File("/data/local/tmp", FILE_NAME));
+
+        for (File f : candidates) {
+            if (f != null && f.exists() && f.isFile()) {
+                String content = readFile(f);
+                android.util.Log.e("FireFrameConfig", "Checking candidate file: " + f.getAbsolutePath() + ", content len: " + (content != null ? content.length() : -1));
+                if (content != null && !content.trim().isEmpty()) {
+                    long mod = f.lastModified();
+                    if (bestContent == null || mod >= bestTime) {
+                        bestTime = mod;
+                        bestContent = content;
+                    }
+                }
+            } else {
+                android.util.Log.e("FireFrameConfig", "Candidate file not found or not file: " + (f != null ? f.getAbsolutePath() : "null"));
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            Uri[] collections = {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                MediaStore.Files.getContentUri("external")
+            };
+            for (Uri collection : collections) {
+                try {
+                    ContentResolver cr = ctx.getContentResolver();
+                    String[] proj = {MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_MODIFIED};
+                    String sel = MediaStore.MediaColumns.DISPLAY_NAME + "=? OR " + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?";
+                    String[] args = {FILE_NAME, "fireframe-config%.json"};
+                    try (Cursor c = cr.query(collection, proj, sel, args,
+                            MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
+                        if (c != null) {
+                            int idIdx = c.getColumnIndex(MediaStore.MediaColumns._ID);
+                            int modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                            while (c.moveToNext()) {
+                                long id = c.getLong(idIdx);
+                                long modMs = (modIdx >= 0 ? c.getLong(modIdx) : 0) * 1000L;
+                                Uri uri = ContentUris.withAppendedId(collection, id);
+                                try (InputStream in = cr.openInputStream(uri)) {
+                                    String content = readStream(in);
+                                    if (content != null && !content.trim().isEmpty()) {
+                                        if (bestContent == null || modMs >= bestTime) {
+                                            bestTime = modMs;
+                                            bestContent = content;
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
         return bestContent;

@@ -22,7 +22,11 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         screen.applyExtras(intent);
+        if (intent != null && intent.hasExtra("import_config")) {
+            screen.importConfigurations();
+        }
     }
 
     @Override
